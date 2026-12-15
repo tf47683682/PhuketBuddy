@@ -529,6 +529,67 @@ fn open_data_dir() {
     let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
 }
 
+/// 用系统默认浏览器打开网址
+fn shell_open(url: &str) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if rc as isize > 32 {
+        return Ok(());
+    }
+    // 兜底：rundll32 走文件协议处理器
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("打开浏览器失败（{e}）"))?;
+    Ok(())
+}
+
+/// 在系统浏览器中打开当前页面（面板按钮 / 站点窗口里的悬浮按钮都会走这里）
+#[tauri::command]
+fn open_in_browser(url: String) -> Result<(), String> {
+    let u = url.trim();
+    if !u.starts_with("https://") {
+        return Err("不支持的地址".into());
+    }
+    shell_open(u)
+}
+
+/// 去掉注入按钮带上的 __pb_open=1 标记（保留原有 query 编码与 hash）
+fn strip_open_marker(url: &str) -> String {
+    let Some(qpos) = url.find('?') else {
+        return url.to_string();
+    };
+    let (base, query_with_mark) = url.split_at(qpos);
+    let query = &query_with_mark[1..];
+    let (query_only, hash) = match query.find('#') {
+        Some(i) => (&query[..i], &query[i..]),
+        None => (query, ""),
+    };
+    let rest: Vec<&str> = query_only
+        .split('&')
+        .filter(|p| *p != "__pb_open=1")
+        .collect();
+    if rest.is_empty() {
+        format!("{base}{hash}")
+    } else {
+        format!("{base}?{}{hash}", rest.join("&"))
+    }
+}
+
 /// 在应用内独立窗口打开任意白名单站点
 async fn open_web_window(app: &AppHandle, url_str: String) -> Result<(), String> {
     let url = url_str.parse().map_err(|_| "URL 无效".to_string())?;
@@ -546,6 +607,22 @@ async fn open_web_window(app: &AppHandle, url_str: String) -> Result<(), String>
         .data_directory(secure::webview_data_dir())
         .inner_size(1040.0, 780.0)
         .min_inner_size(720.0, 520.0)
+        // 注入「在浏览器中打开」悬浮按钮
+        .initialization_script(include_str!("site_script.js"))
+        // 按钮点击后页面会带上 __pb_open=1 试图导航 → 拦下来改走系统浏览器
+        .on_navigation(|u| {
+            if u.query_pairs().any(|(k, v)| k == "__pb_open" && v == "1") {
+                let target = strip_open_marker(u.as_str());
+                secure::log_line(&format!("nav __pb_open -> shell open {target}"));
+                // 放到独立线程里打开，避免在 WebView 回调线程里调 ShellExecute 卡住/无效
+                std::thread::spawn(move || match shell_open(&target) {
+                    Ok(_) => secure::log_line("shell open: ok"),
+                    Err(e) => secure::log_line(&format!("open browser failed: {e}")),
+                });
+                return false;
+            }
+            true
+        })
         .build()
         .map_err(|e| e.to_string())?;
     let _ = w.center();
@@ -1108,7 +1185,7 @@ pub fn run() {
             boot, login, logout, dashboard, save_settings, bubble_down,
             toggle_panel, hide_panel, panel_resize, quit_app, data_path, open_data_dir,
             open_site_window, open_external, ds_status, ds_set_key, ds_clear_key, ds_refresh,
-            bubble_hover, show_bubble_menu, enter_background
+            bubble_hover, show_bubble_menu, enter_background, open_in_browser
         ])
         .build(tauri::generate_context!())
         .expect("error while building PhuketBuddy");
